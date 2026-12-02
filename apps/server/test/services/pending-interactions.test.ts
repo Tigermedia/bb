@@ -79,6 +79,151 @@ function requestPluginInteraction(
   });
 }
 
+function releaseQuestion(head: string) {
+  return {
+    id: "q0",
+    prompt: `Approve merge and release of Tigermedia/workspace PR #123 at exact head ${head}?`,
+    shortLabel: "Release approval",
+    multiSelect: false,
+    allowFreeText: true,
+    options: [
+      {
+        value: "approve",
+        label: "Approve (Recommended)",
+        description:
+          "Approve only this exact repository, pull request, and head.",
+      },
+      {
+        value: "hold",
+        label: "Hold",
+        description: "Keep the release prepared. Do not merge or install it.",
+      },
+    ],
+  };
+}
+
+describe("release card admission", () => {
+  it("serializes both native paths, supersedes without a vote, and preserves the current card on failed verification", async () => {
+    await withTestHarness(async ({ deps, db, hub }) => {
+      const firstHead = "a".repeat(40);
+      const nextHead = "b".repeat(40);
+      let currentHead: string | null = firstHead;
+      const { host } = seedHostSession(deps, { id: "host-release-admission" });
+      const { project } = seedProjectWithSource(deps, { hostId: host.id });
+      const first = seedThread(deps, { projectId: project.id });
+      const second = seedThread(deps, { projectId: project.id });
+      const third = seedThread(deps, { projectId: project.id });
+      const lifecycle = new PendingInteractionLifecycle({
+        ...deps,
+        releaseCardAdmission: {
+          projectId: project.id,
+          repositories: new Set(["tigermedia/workspace"]),
+          currentHead: async () => currentHead,
+        },
+      });
+      const notify = vi.spyOn(hub, "notifyThread");
+      const plugin = (threadId: string, head: string) =>
+        lifecycle.requestPluginInteraction({
+          pluginId: "ask-user-question",
+          rendererId: "ask-user-question",
+          title: "Release approval",
+          threadId,
+          timeoutMs: 10_000,
+          payload: { questions: [releaseQuestion(head)] },
+        });
+      const provider = (threadId: string, head: string) => {
+        const turnId = `turn-${head}`;
+        const providerThreadId = `provider-${threadId}`;
+        seedTurnStarted(deps, { threadId, turnId, providerThreadId });
+        return lifecycle.registerReleaseAwarePendingInteraction({
+          interaction: {
+            providerId: "codex",
+            providerThreadId,
+            providerRequestId: `request-${head}`,
+            turnId,
+            threadId,
+            payload: {
+              kind: "user_question",
+              questions: [releaseQuestion(head)],
+            },
+          },
+        });
+      };
+      const pendingOld = plugin(first.id, firstHead);
+      const duplicate = provider(second.id, firstHead);
+      await expect(duplicate).resolves.toMatchObject({ outcome: "rejected" });
+      const [old] = lifecycle.listPendingThreadInteractions(first.id);
+      expect(old).toBeDefined();
+      expect(lifecycle.listPendingThreadInteractions(second.id)).toEqual([]);
+
+      currentHead = nextHead;
+      const replay = provider(second.id, nextHead);
+      const duplicateNew = plugin(third.id, nextHead);
+      const replacement = await replay;
+      expect(replacement.outcome).toBe("created");
+      await expect(duplicateNew).resolves.toEqual({
+        outcome: "cancelled",
+        reason: "superseded",
+      });
+      await expect(pendingOld).resolves.toEqual({
+        outcome: "cancelled",
+        reason: "superseded",
+      });
+      const stored = db.select().from(pendingInteractionTable).all();
+      expect(stored.filter((row) => row.status === "pending")).toHaveLength(1);
+      expect(stored.find((row) => row.id === old?.id)).toMatchObject({
+        status: "interrupted",
+        statusReason: "superseded",
+        resolution: null,
+      });
+      expect(
+        notify.mock.calls.filter(
+          ([, , metadata]) => metadata?.hasPendingInteraction === true,
+        ),
+      ).toHaveLength(2);
+
+      await expect(provider(third.id, firstHead)).resolves.toMatchObject({
+        outcome: "rejected",
+        reason: expect.stringContaining("stale"),
+      });
+      currentHead = null;
+      await expect(plugin(third.id, "c".repeat(40))).rejects.toThrow(
+        "could not be verified",
+      );
+      expect(lifecycle.listPendingThreadInteractions(second.id)).toHaveLength(
+        1,
+      );
+      if (replacement.outcome === "rejected")
+        throw new Error(replacement.reason);
+      const replacementId = replacement.interaction.id;
+      currentHead = "c".repeat(40);
+      await expect(plugin(third.id, currentHead)).rejects.toThrow(
+        "preceding release waiter is offline",
+      );
+      expect(
+        lifecycle.getThreadInteraction({
+          threadId: second.id,
+          interactionId: replacementId,
+        }).status,
+      ).toBe("pending");
+      db.update(pendingInteractionTable)
+        .set({ status: "resolving" })
+        .where(eq(pendingInteractionTable.id, replacementId))
+        .run();
+      await expect(plugin(third.id, currentHead)).resolves.toEqual({
+        outcome: "cancelled",
+        reason: "superseded",
+      });
+      expect(
+        lifecycle.getThreadInteraction({
+          threadId: second.id,
+          interactionId: replacementId,
+        }).status,
+      ).toBe("resolving");
+    });
+  });
+});
+
 describe("pending interaction lifecycle", () => {
   it("returns a plugin response only through memory and persists metadata only", async () => {
     await withTestHarness(async (harness) => {

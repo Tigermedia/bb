@@ -263,3 +263,8 @@ This index lists every command path that the core CLI registers. Read the task-s
 - `bb browser close`
 - `bb browser capture`
 - `bb browser watch`
+
+Self-hosted servers can opt into exact-head release-card admission with
+`BB_RELEASE_CARD_PROJECT` and `BB_RELEASE_CARD_REPOS`. Use
+`bb thread interactions list <thread>` to inspect superseded cards. A superseded
+interaction carries no approval.

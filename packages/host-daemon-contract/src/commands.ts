@@ -408,7 +408,15 @@ const interactiveResolveCommandSchema = hostDaemonThreadTargetSchema
     providerId: z.string().min(1),
     providerThreadId: z.string().min(1),
     providerRequestId: z.string().min(1),
-    resolution: pendingInteractionResolutionSchema,
+    resolution: z.union([
+      pendingInteractionResolutionSchema,
+      z
+        .object({
+          kind: z.literal("request_cancelled"),
+          reason: z.literal("superseded"),
+        })
+        .strict(),
+    ]),
   })
   .strict();
 

@@ -684,6 +684,7 @@ export type PluginInteractionCancelReason =
   | "thread-deleted"
   | "plugin-disposed"
   | "server-restarted"
+  | "superseded"
   | "timeout";
 
 export type PluginInteractionResult =

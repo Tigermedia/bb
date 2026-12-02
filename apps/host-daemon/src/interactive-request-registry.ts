@@ -2,7 +2,10 @@ import type {
   PendingInteractionCreate,
   PendingInteractionResolution,
 } from "@bb/domain";
-import type { HostDaemonInteractiveRequestResponse } from "@bb/host-daemon-contract";
+import type {
+  HostDaemonCommand,
+  HostDaemonInteractiveRequestResponse,
+} from "@bb/host-daemon-contract";
 import { normalizeCaughtError } from "./error-utils.js";
 
 const DELIVERED_INTERACTIVE_REQUEST_TOMBSTONE_TTL_MS = 5 * 60 * 1000;
@@ -12,7 +15,10 @@ export interface InteractiveResolveCommandInput {
   providerId: string;
   providerRequestId: string;
   providerThreadId: string;
-  resolution: PendingInteractionResolution;
+  resolution: Extract<
+    HostDaemonCommand,
+    { type: "interactive.resolve" }
+  >["resolution"];
   threadId: string;
 }
 
@@ -122,6 +128,7 @@ export class InteractiveRequestRegistry {
         rejectEntry = reject;
       },
     );
+    void promise.catch(() => undefined);
     const entry: PendingInteractiveRequestEntry = {
       interactionId: null,
       promise,
@@ -192,7 +199,19 @@ export class InteractiveRequestRegistry {
 
     this.pendingEntries.delete(key);
     this.addDeliveredTombstone(tombstoneKey);
-    entry.resolve(request.resolution);
+    if (
+      "kind" in request.resolution &&
+      request.resolution.kind === "request_cancelled"
+    ) {
+      entry.reject(
+        new InteractiveRequestRegistryError(
+          "interactive_request_superseded",
+          "This release card was superseded by a card for the current pull request head. No answer was recorded.",
+        ),
+      );
+    } else {
+      entry.resolve(request.resolution);
+    }
   }
 
   interruptThreads(args: InterruptInteractiveThreadsArgs): void {

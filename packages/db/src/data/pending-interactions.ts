@@ -1,9 +1,9 @@
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
 import type { PendingInteractionStatus } from "@bb/domain";
 import type { DbConnection, DbTransaction } from "../connection.js";
 import { createPendingInteractionId } from "../ids.js";
-import { pendingInteractions } from "../schema.js";
+import { pendingInteractions, threads } from "../schema.js";
 
 type PendingInteractionWriteConnection = DbConnection | DbTransaction;
 type PendingInteractionReadConnection = DbConnection | DbTransaction;
@@ -203,6 +203,27 @@ export function listActivePluginPendingInteractions(
     )
     .orderBy(desc(pendingInteractions.createdAt))
     .all();
+}
+
+export function listActiveReleaseCardCandidates(
+  db: PendingInteractionReadConnection,
+  projectId: string,
+): PendingInteractionRow[] {
+  return db.select({ card: pendingInteractions }).from(pendingInteractions)
+    .innerJoin(threads, eq(threads.id, pendingInteractions.threadId))
+    .where(and(
+      eq(threads.projectId, projectId),
+      isNull(threads.deletedAt),
+      isNull(threads.archivedAt),
+      inArray(pendingInteractions.status, ["pending", "resolving"]),
+      or(isNull(pendingInteractions.expiresAt), gt(pendingInteractions.expiresAt, Date.now())),
+      or(eq(pendingInteractions.originKind, "provider"), and(
+        eq(pendingInteractions.pluginId, "ask-user-question"),
+        eq(pendingInteractions.rendererId, "ask-user-question"),
+      )),
+      sql`instr(${pendingInteractions.payload}, ' at exact head ') > 0`,
+    ))
+    .all().map(({ card }) => card);
 }
 
 export function getActivePendingInteractionForThread(

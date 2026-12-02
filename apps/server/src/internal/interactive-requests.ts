@@ -183,9 +183,10 @@ export function registerInternalInteractiveRequestRoutes(
         );
       }
 
-      const registered = deps.pendingInteractions.registerPendingInteraction({
-        interaction: payload.interaction,
-      });
+      const registered =
+        await deps.pendingInteractions.registerReleaseAwarePendingInteraction({
+          interaction: payload.interaction,
+        });
       if (registered.outcome === "rejected") {
         return context.json({
           outcome: "rejected",
