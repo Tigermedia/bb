@@ -66,6 +66,11 @@ export default function plugin(bb: BbPluginApi) {
       }
 
       if (result.outcome === "cancelled") {
+        if (result.reason === "superseded") {
+          return errorResult(
+            "This release card was superseded or is already open for this pull request. No answer was recorded.",
+          );
+        }
         return errorResult(
           result.reason === "timeout"
             ? buildTimeoutMessage(Date.now() - askedAt)

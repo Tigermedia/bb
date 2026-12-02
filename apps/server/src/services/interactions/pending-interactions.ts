@@ -9,6 +9,7 @@ import {
   interruptPendingInteractionsForThreads,
   interruptPendingInteractionsForPlugin,
   listActivePluginPendingInteractions,
+  listActiveReleaseCardCandidates,
   listPendingInteractionsByThread,
   setPendingInteractionInterrupted,
   setPendingInteractionResolved,
@@ -56,6 +57,13 @@ import {
   validatePendingInteractionResolution,
 } from "./pending-interaction-validation.js";
 import { emitPluginInteractionPending } from "../plugins/plugin-thread-events.js";
+import {
+  configuredReleaseCardAdmission,
+  releaseCardScope,
+  ReleaseCardAdmissionConflict,
+  type ReleaseCardAdmission,
+  type ReleaseCardScope,
+} from "./release-card-admission.js";
 
 type RegisterPendingInteractionResult =
   | {
@@ -100,6 +108,7 @@ export type PluginInteractionCancelReason =
   | "thread-deleted"
   | "plugin-disposed"
   | "server-restarted"
+  | "superseded"
   | "timeout";
 
 export type PluginInteractionResult =
@@ -235,7 +244,9 @@ function buildInteractiveResolveCommand(
   };
 }
 
-type PendingInteractionLifecycleArgs = CreateLifecycleDeps;
+type PendingInteractionLifecycleArgs = CreateLifecycleDeps & {
+  releaseCardAdmission?: ReleaseCardAdmission;
+};
 
 export type ThreadInteractionSettledListener = (threadId: string) => void;
 
@@ -273,12 +284,16 @@ function notifyInteractionChanged({
 export class PendingInteractionLifecycle {
   private readonly deps: CreateLifecycleDeps;
   private readonly pluginWaiters = new Map<string, PluginInteractionWaiter>();
+  private readonly releaseCardAdmission: ReleaseCardAdmission | null;
+  private readonly releaseAdmissionTails = new Map<string, Promise<void>>();
   private pluginDirectory: PendingInteractionPluginDirectory | null = null;
   private started = false;
   private interactionSettledListener: ThreadInteractionSettledListener | null =
     null;
 
   constructor(args: PendingInteractionLifecycleArgs) {
+    this.releaseCardAdmission =
+      args.releaseCardAdmission ?? configuredReleaseCardAdmission();
     this.deps = {
       config: args.config,
       db: args.db,
@@ -354,12 +369,203 @@ export class PendingInteractionLifecycle {
     );
   }
 
+  async registerReleaseAwarePendingInteraction(
+    args: RegisterPendingInteractionArgs,
+  ): Promise<RegisterPendingInteractionResult> {
+    const { interaction } = args;
+    const scope =
+      interaction.payload.kind === "user_question"
+        ? this.managedReleaseScope(interaction.threadId, interaction.payload)
+        : null;
+    if (!scope) return this.registerPendingInteraction(args);
+    try {
+      return await this.verifyReleaseCard(scope, () =>
+        this.registerPendingInteraction(args, scope),
+      );
+    } catch (error) {
+      if (!(error instanceof ReleaseCardAdmissionConflict)) throw error;
+      return { outcome: "rejected", reason: error.message };
+    }
+  }
+
+  private managedReleaseScope(
+    threadId: string,
+    payload: unknown,
+  ): ReleaseCardScope | null {
+    const policy = this.releaseCardAdmission;
+    if (!policy) return null;
+    const scope = releaseCardScope(payload);
+    if (!scope || !policy.repositories.has(scope.repository)) return null;
+    const thread = getThread(this.deps.db, threadId);
+    return thread?.projectId === policy.projectId ? scope : null;
+  }
+
+  private async verifyReleaseCard<T>(
+    scope: ReleaseCardScope,
+    admit: () => T,
+  ): Promise<T> {
+    const key = `${scope.repository}#${scope.number}`;
+    const preceding = this.releaseAdmissionTails.get(key) ?? Promise.resolve();
+    const admission = preceding.then(async () => {
+      const currentHead = await this.releaseCardAdmission?.currentHead(scope);
+      if (currentHead !== scope.head) {
+        throw new ReleaseCardAdmissionConflict(
+          currentHead
+            ? "This release request is for a stale pull request head."
+            : "The current pull request head could not be verified.",
+        );
+      }
+      return admit();
+    });
+    const tail = admission.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.releaseAdmissionTails.set(key, tail);
+    try {
+      return await admission;
+    } finally {
+      if (this.releaseAdmissionTails.get(key) === tail)
+        this.releaseAdmissionTails.delete(key);
+    }
+  }
+
+  private retireReleaseCards(
+    tx: DbTransaction,
+    scope: ReleaseCardScope | undefined,
+    threadId: string,
+  ): PendingInteractionRow[] {
+    const policy = this.releaseCardAdmission;
+    if (!scope || !policy) return [];
+    const candidates = listActiveReleaseCardCandidates(
+      tx,
+      policy.projectId,
+    ).flatMap((row) => {
+      const card = this.parseListRows([row])[0];
+      if (!card) return [];
+      const payload =
+        card.payload.kind === "user_question"
+          ? card.payload
+          : card.payload.kind === "plugin" && row.originKind === "plugin"
+            ? card.payload.data
+            : null;
+      const existing = releaseCardScope(payload);
+      return existing?.repository === scope.repository &&
+        existing.number === scope.number
+        ? [{ row, head: existing.head }]
+        : [];
+    });
+    if (
+      candidates.some(
+        ({ head, row }) => head === scope.head || row.status === "resolving",
+      )
+    ) {
+      throw new ReleaseCardAdmissionConflict(
+        "A release card is already pending for this head or has an answer in flight.",
+        true,
+      );
+    }
+    for (const { row } of candidates) {
+      if (row.originKind !== "provider") continue;
+      const thread = getThread(tx, row.threadId);
+      const environment = thread?.environmentId
+        ? getEnvironment(tx, thread.environmentId)
+        : null;
+      if (!environment || !this.deps.hub.hasDaemonForHost(environment.hostId)) {
+        throw new ReleaseCardAdmissionConflict(
+          "The preceding release waiter is offline. Retry when its host is connected.",
+        );
+      }
+    }
+    const waiting = getActivePendingInteractionForThread(tx, threadId);
+    if (waiting && !candidates.some(({ row }) => row.id === waiting.id)) {
+      throw new ReleaseCardAdmissionConflict(
+        "The source thread is already awaiting a different interaction.",
+      );
+    }
+    return candidates.map(({ row }) => {
+      const retired = setPendingInteractionInterrupted(tx, {
+        id: row.id,
+        statusReason: "superseded",
+      });
+      if (!retired)
+        throw new ReleaseCardAdmissionConflict(
+          "The preceding release card changed during admission.",
+        );
+      return retired;
+    });
+  }
+
+  private publishSupersededReleaseCards(rows: PendingInteractionRow[]): void {
+    for (const row of rows) {
+      const card = toPendingInteraction(row);
+      try {
+        this.settleInterruptedPluginWaiter(card);
+        if (!isPluginPendingInteraction(card))
+          this.cancelProviderReleaseWaiter(card);
+        appendPendingInteractionTimelineEvent(this.deps, card);
+        const hasPendingInteraction = this.hasPendingThreadInteraction(
+          card.threadId,
+        );
+        notifyInteractionChanged({
+          deps: this.deps,
+          hasPendingInteraction,
+          threadId: card.threadId,
+        });
+        if (!hasPendingInteraction)
+          this.notifyInteractionSettled(card.threadId);
+      } catch (error) {
+        this.deps.logger.warn(
+          { err: error, interactionId: row.id },
+          "Failed to settle superseded release card",
+        );
+      }
+    }
+  }
+
+  private cancelProviderReleaseWaiter(card: PendingInteraction): void {
+    if (isPluginPendingInteraction(card)) return;
+    const thread = getThread(this.deps.db, card.threadId);
+    const environment = thread?.environmentId
+      ? getEnvironment(this.deps.db, thread.environmentId)
+      : null;
+    if (!environment) return;
+    startLiveHostCommand(
+      { ...this.deps, pendingInteractions: this },
+      {
+        command: {
+          type: "interactive.resolve",
+          environmentId: environment.id,
+          threadId: card.threadId,
+          interactionId: card.id,
+          providerId: card.providerId,
+          providerThreadId: card.providerThreadId,
+          providerRequestId: card.providerRequestId,
+          resolution: { kind: "request_cancelled", reason: "superseded" },
+        },
+        hostId: environment.hostId,
+        timeoutMs: 15_000,
+        onError: ({ error }) => {
+          this.deps.logger.warn(
+            { err: error, interactionId: card.id },
+            "Failed to reach superseded provider release waiter",
+          );
+        },
+      },
+    );
+  }
+
   registerPendingInteraction(
     args: RegisterPendingInteractionArgs,
+    releaseScope?: ReleaseCardScope,
   ): RegisterPendingInteractionResult {
     const { interaction } = args;
     const thread = getThread(this.deps.db, interaction.threadId);
-    if (!thread || thread.deletedAt !== null) {
+    if (
+      !thread ||
+      thread.deletedAt !== null ||
+      (releaseScope && thread.archivedAt !== null)
+    ) {
       return {
         outcome: "rejected",
         reason: "Thread does not exist",
@@ -409,6 +615,11 @@ export class PendingInteractionLifecycle {
         };
       }
 
+      const superseded = this.retireReleaseCards(
+        tx,
+        releaseScope,
+        interaction.threadId,
+      );
       const pendingForThread = getActivePendingInteractionForThread(
         tx,
         interaction.threadId,
@@ -422,6 +633,7 @@ export class PendingInteractionLifecycle {
 
       return {
         outcome: "created" as const,
+        superseded,
         row: createPendingInteraction(tx, {
           threadId: interaction.threadId,
           turnId: interaction.turnId,
@@ -442,6 +654,7 @@ export class PendingInteractionLifecycle {
     const pendingInteraction = toPendingInteraction(registered.row);
 
     if (registered.outcome === "created") {
+      this.publishSupersededReleaseCards(registered.superseded);
       appendPendingInteractionTimelineEvent(this.deps, pendingInteraction);
       notifyInteractionChanged({
         deps: this.deps,
@@ -460,8 +673,36 @@ export class PendingInteractionLifecycle {
   requestPluginInteraction(
     args: RequestPluginInteractionArgs,
   ): Promise<PluginInteractionResult> {
+    const scope =
+      args.pluginId === "ask-user-question" &&
+      args.rendererId === "ask-user-question" &&
+      args.title === "Release approval"
+        ? this.managedReleaseScope(args.threadId, args.payload)
+        : null;
+    if (!scope) return this.createPluginInteraction(args);
+    return this.verifyReleaseCard(scope, () => ({
+      pending: this.createPluginInteraction(args, scope),
+    })).then(
+      ({ pending }) => pending,
+      (error: unknown) => {
+        if (!(error instanceof ReleaseCardAdmissionConflict)) throw error;
+        if (error.duplicate)
+          return { outcome: "cancelled", reason: "superseded" };
+        throw new ApiError(409, "invalid_request", error.message);
+      },
+    );
+  }
+
+  private createPluginInteraction(
+    args: RequestPluginInteractionArgs,
+    releaseScope?: ReleaseCardScope,
+  ): Promise<PluginInteractionResult> {
     const thread = getThread(this.deps.db, args.threadId);
-    if (!thread || thread.deletedAt !== null) {
+    if (
+      !thread ||
+      thread.deletedAt !== null ||
+      (releaseScope && thread.archivedAt !== null)
+    ) {
       throw new ApiError(404, "invalid_request", "Thread does not exist");
     }
     if (args.signal?.aborted) {
@@ -472,7 +713,12 @@ export class PendingInteractionLifecycle {
     }
 
     const expiresAt = Date.now() + args.timeoutMs;
-    const row = this.deps.db.transaction((tx) => {
+    const { row, superseded } = this.deps.db.transaction((tx) => {
+      const superseded = this.retireReleaseCards(
+        tx,
+        releaseScope,
+        args.threadId,
+      );
       if (getActivePendingInteractionForThread(tx, args.threadId)) {
         throw new ApiError(
           409,
@@ -480,7 +726,7 @@ export class PendingInteractionLifecycle {
           `Thread ${args.threadId} is already awaiting user interaction`,
         );
       }
-      return createPendingInteraction(tx, {
+      const row = createPendingInteraction(tx, {
         originKind: "plugin",
         pluginId: args.pluginId,
         rendererId: args.rendererId,
@@ -493,7 +739,9 @@ export class PendingInteractionLifecycle {
           data: args.payload,
         }),
       });
+      return { row, superseded };
     });
+    this.publishSupersededReleaseCards(superseded);
     const interaction = toPendingInteraction(row);
 
     const pending = new Promise<PluginInteractionResult>((resolve) => {
@@ -756,6 +1004,11 @@ export class PendingInteractionLifecycle {
   settleInteractiveResolveCommandResultInTransaction(
     args: SettleInteractiveResolveCommandResultArgs,
   ): void {
+    if (
+      "kind" in args.command.resolution &&
+      args.command.resolution.kind === "request_cancelled"
+    )
+      return;
     if (!args.report.ok) {
       this.interruptPendingInteractionInTransaction(args.deps, {
         interactionId: args.command.interactionId,
@@ -1071,6 +1324,7 @@ export class PendingInteractionLifecycle {
       case "thread-deleted":
       case "plugin-disposed":
       case "server-restarted":
+      case "superseded":
       case "timeout":
         return reason;
       default:

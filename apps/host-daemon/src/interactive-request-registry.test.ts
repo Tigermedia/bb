@@ -83,6 +83,31 @@ describe("InteractiveRequestRegistry", () => {
     await expect(pending).resolves.toEqual(resolution);
   });
 
+  it("rejects a superseded exact provider waiter without delivering an answer", async () => {
+    const request = createCommandApprovalRequest();
+    const registry = createRegistry({
+      registerRequest: async () => ({
+        outcome: "created",
+        interactionId: "pint_registry",
+        status: "pending",
+      }),
+    });
+    const pending = registry.registerAndWait(request);
+    const command: Parameters<typeof registry.resolve>[0] = {
+      interactionId: "pint_registry",
+      providerId: request.providerId,
+      providerRequestId: request.providerRequestId,
+      providerThreadId: request.providerThreadId,
+      resolution: { kind: "request_cancelled", reason: "superseded" },
+      threadId: request.threadId,
+    };
+    registry.resolve(command);
+    registry.resolve(command);
+    await expect(pending).rejects.toMatchObject({
+      code: "interactive_request_superseded",
+    });
+  });
+
   it("deduplicates registration retries for the same live provider request", async () => {
     const request = createCommandApprovalRequest();
     const registration =

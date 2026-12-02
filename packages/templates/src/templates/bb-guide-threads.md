@@ -364,3 +364,8 @@ Lifecycle:
 
 Read-only commands require a thread ID or --self where supported.
 Mutating thread lifecycle and messaging commands require an explicit ID or --self.
+
+Self-hosted servers can opt into exact-head release-card admission with
+`BB_RELEASE_CARD_PROJECT` and `BB_RELEASE_CARD_REPOS`. Use
+`bb thread interactions list <thread>` to inspect superseded cards. A superseded
+interaction carries no approval.
