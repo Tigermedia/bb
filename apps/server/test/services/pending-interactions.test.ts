@@ -28,6 +28,7 @@ import {
   createUserAnswerResolution,
   createUserQuestionPayload,
 } from "../helpers/pending-interactions.js";
+import { registerHostRpcResponder } from "../helpers/host-rpc.js";
 import { withTestHarness } from "../helpers/test-app.js";
 
 function registerPendingInteraction(
@@ -104,14 +105,24 @@ function releaseQuestion(head: string) {
 
 describe("release card admission", () => {
   it("serializes both native paths, supersedes without a vote, and preserves the current card on failed verification", async () => {
-    await withTestHarness(async ({ deps, db, hub }) => {
+    await withTestHarness(async (harness) => {
+      const { deps, db, hub } = harness;
       const firstHead = "a".repeat(40);
       const nextHead = "b".repeat(40);
       let currentHead: string | null = firstHead;
-      const { host } = seedHostSession(deps, { id: "host-release-admission" });
+      const { host, session } = seedHostSession(deps, {
+        id: "host-release-admission",
+      });
       const { project } = seedProjectWithSource(deps, { hostId: host.id });
       const first = seedThread(deps, { projectId: project.id });
-      const second = seedThread(deps, { projectId: project.id });
+      const environment = seedEnvironment(deps, {
+        hostId: host.id,
+        projectId: project.id,
+      });
+      const second = seedThread(deps, {
+        projectId: project.id,
+        environmentId: environment.id,
+      });
       const third = seedThread(deps, { projectId: project.id });
       const lifecycle = new PendingInteractionLifecycle({
         ...deps,
@@ -197,6 +208,7 @@ describe("release card admission", () => {
         throw new Error(replacement.reason);
       const replacementId = replacement.interaction.id;
       currentHead = "c".repeat(40);
+      hub.unregisterDaemon(session.id);
       await expect(plugin(third.id, currentHead)).rejects.toThrow(
         "preceding release waiter is offline",
       );
@@ -220,6 +232,54 @@ describe("release card admission", () => {
           interactionId: replacementId,
         }).status,
       ).toBe("resolving");
+      db.update(pendingInteractionTable)
+        .set({ status: "pending" })
+        .where(eq(pendingInteractionTable.id, replacementId))
+        .run();
+      const responder = registerHostRpcResponder(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        handle: () => ({ ok: true, result: {} }),
+      });
+      const finalWait = plugin(third.id, currentHead);
+      await vi.waitFor(() =>
+        expect(responder.requests.map(({ command }) => command)).toEqual([
+          expect.objectContaining({
+            type: "interactive.resolve",
+            interactionId: replacementId,
+            providerThreadId: `provider-${second.id}`,
+            providerRequestId: `request-${nextHead}`,
+            resolution: { kind: "request_cancelled", reason: "superseded" },
+          }),
+        ]),
+      );
+      expect(
+        db
+          .select()
+          .from(pendingInteractionTable)
+          .all()
+          .filter((row) => row.status === "pending"),
+      ).toHaveLength(1);
+      expect(
+        lifecycle.getThreadInteraction({
+          threadId: second.id,
+          interactionId: replacementId,
+        }),
+      ).toMatchObject({
+        status: "interrupted",
+        statusReason: "superseded",
+        resolution: null,
+      });
+      const [finalCard] = lifecycle.listPendingThreadInteractions(third.id);
+      lifecycle.cancelPluginInteraction({
+        threadId: third.id,
+        interactionId: finalCard!.id,
+        reason: "user",
+      });
+      await expect(finalWait).resolves.toEqual({
+        outcome: "cancelled",
+        reason: "user",
+      });
     });
   });
 });
